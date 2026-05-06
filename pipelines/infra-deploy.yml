@@ -1,0 +1,192 @@
+# pipelines/infra-deploy.yml
+# Deploy GhostRunner infrastructure via Bicep.
+#
+# Stages
+#   Validate  – lint & what-if for all Bicep templates
+#   DeployACR – provision Azure Container Registry
+#   DeployVMSS – provision VMSS fleet (depends on ACR)
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - infra/**
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - infra/**
+
+parameters:
+  - name: environment
+    displayName: 'Target environment'
+    type: string
+    default: dev
+    values:
+      - dev
+      - prod
+
+  - name: forceDeployAll
+    displayName: 'Force deploy all stages'
+    type: boolean
+    default: false
+
+variables:
+  - template: templates/common-vars.yml
+  - name: ENVIRONMENT
+    value: '${{ parameters.environment }}'
+
+stages:
+  # ────────────────────────────────────────────────────────────────────
+  # Stage 1 – Validate
+  # ────────────────────────────────────────────────────────────────────
+  - stage: Validate
+    displayName: 'Validate Bicep Templates'
+    jobs:
+      - job: BicepValidation
+        displayName: 'Lint & Build'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: 'Install / upgrade Bicep'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az bicep install
+                az bicep version
+
+          - task: AzureCLI@2
+            displayName: 'Bicep build – ACR'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az bicep build --file infra/acr/main.bicep
+
+          - task: AzureCLI@2
+            displayName: 'Bicep build – VMSS'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az bicep build --file infra/vmss/main.bicep
+
+          - task: AzureCLI@2
+            displayName: 'Bicep build – shared modules'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                for f in $(find infra/shared -name '*.bicep' 2>/dev/null); do
+                  echo "Building $f ..."
+                  az bicep build --file "$f"
+                done
+
+  # ────────────────────────────────────────────────────────────────────
+  # Stage 2 – Deploy ACR
+  # ────────────────────────────────────────────────────────────────────
+  - stage: DeployACR
+    displayName: 'Deploy ACR'
+    dependsOn: Validate
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployACR
+        displayName: 'Deploy Container Registry'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'ghostrunner-${{ parameters.environment }}'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: AzureCLI@2
+                  displayName: 'What-If – ACR'
+                  inputs:
+                    azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      az deployment group what-if \
+                        --resource-group $(RG_ACR) \
+                        --template-file infra/acr/main.bicep \
+                        --parameters environment=$(ENVIRONMENT) \
+                                     location=$(PRIMARY_REGION)
+
+                - task: AzureCLI@2
+                  displayName: 'Deploy – ACR'
+                  inputs:
+                    azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      az deployment group create \
+                        --resource-group $(RG_ACR) \
+                        --template-file infra/acr/main.bicep \
+                        --parameters environment=$(ENVIRONMENT) \
+                                     location=$(PRIMARY_REGION) \
+                        --name "acr-$(Build.BuildId)"
+
+  # ────────────────────────────────────────────────────────────────────
+  # Stage 3 – Deploy VMSS (depends on ACR)
+  # ────────────────────────────────────────────────────────────────────
+  - stage: DeployVMSS
+    displayName: 'Deploy VMSS Fleet'
+    dependsOn: DeployACR
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployVMSS
+        displayName: 'Deploy VMSS'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'ghostrunner-${{ parameters.environment }}'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: AzureCLI@2
+                  displayName: 'What-If – VMSS'
+                  inputs:
+                    azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      az deployment group what-if \
+                        --resource-group $(RG_VMSS) \
+                        --template-file infra/vmss/main.bicep \
+                        --parameters environment=$(ENVIRONMENT) \
+                                     location=$(PRIMARY_REGION) \
+                                     acrLoginServer=$(ACR_LOGIN_SERVER)
+
+                - task: AzureCLI@2
+                  displayName: 'Deploy – VMSS'
+                  inputs:
+                    azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      az deployment group create \
+                        --resource-group $(RG_VMSS) \
+                        --template-file infra/vmss/main.bicep \
+                        --parameters environment=$(ENVIRONMENT) \
+                                     location=$(PRIMARY_REGION) \
+                                     acrLoginServer=$(ACR_LOGIN_SERVER) \
+                        --name "vmss-$(Build.BuildId)"

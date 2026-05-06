@@ -1,0 +1,13 @@
+{
+  "name": "scraping-worker-webcall",
+  "version": "1.0.0",
+  "description": "Docker worker container for web call browser automation using Playwright",
+  "main": "worker.js",
+  "private": true,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "playwright": "^1.52.0"
+  }
+}

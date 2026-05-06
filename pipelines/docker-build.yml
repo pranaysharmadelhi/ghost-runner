@@ -1,0 +1,177 @@
+# pipelines/docker-build.yml
+# Build, scan, and push the scraping-worker-webcall Docker image to ACR.
+#
+# Stages
+#   Build  – always runs (PR + CI)
+#   Scan   – Trivy vulnerability scan
+#   Push   – only on main branch after a successful scan
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - docker/scraping-worker-webcall/**
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - docker/scraping-worker-webcall/**
+
+variables:
+  - template: templates/common-vars.yml
+  - name: ENVIRONMENT
+    value: 'prod'
+  - name: IMAGE_REPO
+    value: '$(ACR_LOGIN_SERVER)/$(DOCKER_IMAGE_NAME)'
+
+stages:
+  # ────────────────────────────────────────────────────────────────────
+  # Stage 1 – Build
+  # ────────────────────────────────────────────────────────────────────
+  - stage: Build
+    displayName: 'Build Docker Image'
+    jobs:
+      - job: BuildImage
+        displayName: 'Build & Tag'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - script: |
+              SHORT_SHA=$(git rev-parse --short HEAD)
+              echo "##vso[task.setvariable variable=GIT_SHORT_SHA]$SHORT_SHA"
+            displayName: 'Resolve git short SHA'
+
+          # Docker layer cache – speeds up rebuilds
+          - task: Cache@2
+            displayName: 'Cache Docker layers'
+            inputs:
+              key: 'docker | "$(Agent.OS)" | docker/scraping-worker-webcall/Dockerfile'
+              path: '$(Pipeline.Workspace)/docker-cache'
+              restoreKeys: |
+                docker | "$(Agent.OS)"
+
+          - task: Docker@2
+            displayName: 'Build image'
+            inputs:
+              command: build
+              Dockerfile: 'docker/scraping-worker-webcall/Dockerfile'
+              buildContext: 'docker/scraping-worker-webcall'
+              tags: |
+                $(Build.BuildId)
+                latest
+                $(GIT_SHORT_SHA)
+              arguments: >-
+                --build-arg BUILDKIT_INLINE_CACHE=1
+                --cache-from $(IMAGE_REPO):latest
+              repository: '$(DOCKER_IMAGE_NAME)'
+
+          # Save image for downstream stages
+          - script: |
+              mkdir -p $(Pipeline.Workspace)/docker-image
+              docker save $(DOCKER_IMAGE_NAME):$(Build.BuildId) \
+                -o $(Pipeline.Workspace)/docker-image/image.tar
+            displayName: 'Export image tarball'
+
+          - publish: $(Pipeline.Workspace)/docker-image
+            artifact: docker-image
+            displayName: 'Publish image artifact'
+
+  # ────────────────────────────────────────────────────────────────────
+  # Stage 2 – Scan
+  # ────────────────────────────────────────────────────────────────────
+  - stage: Scan
+    displayName: 'Vulnerability Scan'
+    dependsOn: Build
+    jobs:
+      - job: TrivyScan
+        displayName: 'Trivy Scan'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - download: current
+            artifact: docker-image
+            displayName: 'Download image artifact'
+
+          - script: |
+              docker load -i $(Pipeline.Workspace)/docker-image/image.tar
+            displayName: 'Load Docker image'
+
+          - script: |
+              curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+                | sh -s -- -b /usr/local/bin
+            displayName: 'Install Trivy'
+
+          - script: |
+              trivy image \
+                --severity HIGH,CRITICAL \
+                --exit-code 1 \
+                --no-progress \
+                --format table \
+                $(DOCKER_IMAGE_NAME):$(Build.BuildId)
+            displayName: 'Run Trivy scan'
+
+          - script: |
+              trivy image \
+                --format json \
+                --output $(Build.ArtifactStagingDirectory)/trivy-report.json \
+                $(DOCKER_IMAGE_NAME):$(Build.BuildId)
+            displayName: 'Generate Trivy JSON report'
+            condition: always()
+
+          - publish: $(Build.ArtifactStagingDirectory)/trivy-report.json
+            artifact: trivy-report
+            displayName: 'Publish scan report'
+            condition: always()
+
+  # ────────────────────────────────────────────────────────────────────
+  # Stage 3 – Push (main branch only)
+  # ────────────────────────────────────────────────────────────────────
+  - stage: Push
+    displayName: 'Push to ACR'
+    dependsOn: Scan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: PushImage
+        displayName: 'Tag & Push'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - download: current
+            artifact: docker-image
+            displayName: 'Download image artifact'
+
+          - script: |
+              docker load -i $(Pipeline.Workspace)/docker-image/image.tar
+            displayName: 'Load Docker image'
+
+          - script: |
+              SHORT_SHA=$(git rev-parse --short HEAD)
+              echo "##vso[task.setvariable variable=GIT_SHORT_SHA]$SHORT_SHA"
+            displayName: 'Resolve git short SHA'
+
+          - task: AzureCLI@2
+            displayName: 'Login to ACR & push'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                az acr login --name $(ACR_NAME)
+
+                for TAG in "$(Build.BuildId)" "latest" "$(GIT_SHORT_SHA)"; do
+                  docker tag $(DOCKER_IMAGE_NAME):$(Build.BuildId) \
+                    $(IMAGE_REPO):${TAG}
+                  docker push $(IMAGE_REPO):${TAG}
+                done
+
+                echo "✅ Pushed $(IMAGE_REPO) with tags: $(Build.BuildId), latest, $(GIT_SHORT_SHA)"

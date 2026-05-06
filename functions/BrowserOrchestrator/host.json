@@ -1,0 +1,27 @@
+{
+  "version": "2.0",
+  "logging": {
+    "applicationInsights": {
+      "samplingSettings": {
+        "isEnabled": true,
+        "excludedTypes": "Request"
+      },
+      "enableLiveMetricsFilters": true
+    },
+    "logLevel": {
+      "default": "Information",
+      "GhostRunner.BrowserOrchestrator": "Information",
+      "DurableTask": "Warning"
+    }
+  },
+  "extensions": {
+    "durableTask": {
+      "maxConcurrentActivityFunctions": 10,
+      "maxConcurrentOrchestratorFunctions": 5
+    },
+    "http": {
+      "routePrefix": "api"
+    }
+  },
+  "functionTimeout": "00:15:00"
+}

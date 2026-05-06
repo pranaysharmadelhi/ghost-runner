@@ -1,0 +1,10 @@
+node_modules/
+obj/
+bin/
+*.log
+*.tmp
+*.bak
+*.swp
+.DS_Store
+.idea/
+.vscode/

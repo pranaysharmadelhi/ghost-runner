@@ -1,0 +1,276 @@
+# pipelines/function-deploy.yml
+# Build, test, and deploy the BrowserOrchestrator Azure Function App.
+#
+# Stages
+#   Build     – restore, build, test, publish
+#   DeployDev – deploy to dev slot
+#   DeployStaging – deploy to staging slot (with approval)
+#   DeployProd    – swap staging → production (with approval)
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - functions/**
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - functions/**
+
+parameters:
+  - name: deployToProd
+    displayName: 'Deploy all the way to production?'
+    type: boolean
+    default: false
+
+variables:
+  - template: templates/common-vars.yml
+  - name: DOTNET_VERSION
+    value: '8.0.x'
+  - name: FUNCTION_PROJECT
+    value: 'functions/BrowserOrchestrator'
+  - name: FUNCTION_APP_BASE_NAME
+    value: 'func-ghostrunner-orchestrator'
+  - name: BUILD_CONFIGURATION
+    value: 'Release'
+
+stages:
+  # ────────────────────────────────────────────────────────────────────
+  # Stage 1 – Build & Test
+  # ────────────────────────────────────────────────────────────────────
+  - stage: Build
+    displayName: 'Build & Test'
+    jobs:
+      - job: BuildAndTest
+        displayName: 'Restore → Build → Test → Publish'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - task: UseDotNet@2
+            displayName: 'Use .NET $(DOTNET_VERSION)'
+            inputs:
+              packageType: sdk
+              version: '$(DOTNET_VERSION)'
+
+          - script: dotnet restore $(FUNCTION_PROJECT)
+            displayName: 'Restore NuGet packages'
+
+          - script: >-
+              dotnet build $(FUNCTION_PROJECT)
+              --configuration $(BUILD_CONFIGURATION)
+              --no-restore
+            displayName: 'Build'
+
+          - script: >-
+              dotnet test $(FUNCTION_PROJECT)
+              --configuration $(BUILD_CONFIGURATION)
+              --no-build
+              --logger trx
+              --results-directory $(Agent.TempDirectory)/test-results
+            displayName: 'Run tests'
+            continueOnError: false
+
+          - task: PublishTestResults@2
+            displayName: 'Publish test results'
+            condition: always()
+            inputs:
+              testResultsFormat: VSTest
+              testResultsFiles: '$(Agent.TempDirectory)/test-results/**/*.trx'
+
+          - script: >-
+              dotnet publish $(FUNCTION_PROJECT)
+              --configuration $(BUILD_CONFIGURATION)
+              --no-build
+              --output $(Build.ArtifactStagingDirectory)/function-app
+            displayName: 'Publish artifacts'
+
+          - publish: $(Build.ArtifactStagingDirectory)/function-app
+            artifact: function-app
+            displayName: 'Upload function-app artifact'
+
+  # ────────────────────────────────────────────────────────────────────
+  # Stage 2 – Deploy Dev
+  # ────────────────────────────────────────────────────────────────────
+  - stage: DeployDev
+    displayName: 'Deploy → Dev'
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    variables:
+      - name: ENVIRONMENT
+        value: dev
+    jobs:
+      - deployment: DeployDevSlot
+        displayName: 'Deploy to dev'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'ghostrunner-dev'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: function-app
+
+                - task: AzureFunctionApp@2
+                  displayName: 'Deploy Function App – Dev'
+                  inputs:
+                    azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+                    appType: functionApp
+                    appName: '$(FUNCTION_APP_BASE_NAME)-dev'
+                    package: '$(Pipeline.Workspace)/function-app/**'
+                    deploymentMethod: auto
+
+                - task: AzureCLI@2
+                  displayName: 'Smoke test – Dev'
+                  inputs:
+                    azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      FUNC_URL="https://$(FUNCTION_APP_BASE_NAME)-dev.azurewebsites.net/api/health"
+                      echo "Smoke testing $FUNC_URL ..."
+
+                      for i in $(seq 1 5); do
+                        STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$FUNC_URL" || true)
+                        if [ "$STATUS" = "200" ]; then
+                          echo "✅ Health check passed"
+                          exit 0
+                        fi
+                        echo "Attempt $i – HTTP $STATUS, retrying in 10s ..."
+                        sleep 10
+                      done
+
+                      echo "##vso[task.logissue type=warning]Health check returned $STATUS"
+
+  # ────────────────────────────────────────────────────────────────────
+  # Stage 3 – Deploy Staging
+  # ────────────────────────────────────────────────────────────────────
+  - stage: DeployStaging
+    displayName: 'Deploy → Staging'
+    dependsOn: DeployDev
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    variables:
+      - name: ENVIRONMENT
+        value: staging
+    jobs:
+      - deployment: DeployStagingSlot
+        displayName: 'Deploy to staging slot'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'ghostrunner-staging'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: function-app
+
+                - task: AzureFunctionApp@2
+                  displayName: 'Deploy Function App – Staging Slot'
+                  inputs:
+                    azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+                    appType: functionApp
+                    appName: '$(FUNCTION_APP_BASE_NAME)-prod'
+                    package: '$(Pipeline.Workspace)/function-app/**'
+                    deploymentMethod: auto
+                    slotName: staging
+
+                - task: AzureCLI@2
+                  displayName: 'Smoke test – Staging'
+                  inputs:
+                    azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      FUNC_URL="https://$(FUNCTION_APP_BASE_NAME)-prod-staging.azurewebsites.net/api/health"
+                      echo "Smoke testing $FUNC_URL ..."
+
+                      for i in $(seq 1 5); do
+                        STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$FUNC_URL" || true)
+                        if [ "$STATUS" = "200" ]; then
+                          echo "✅ Staging health check passed"
+                          exit 0
+                        fi
+                        echo "Attempt $i – HTTP $STATUS, retrying in 10s ..."
+                        sleep 10
+                      done
+
+                      echo "##vso[task.logissue type=error]Staging health check failed"
+                      exit 1
+
+  # ────────────────────────────────────────────────────────────────────
+  # Stage 4 – Deploy Prod (slot swap)
+  # ────────────────────────────────────────────────────────────────────
+  - stage: DeployProd
+    displayName: 'Deploy → Production'
+    dependsOn: DeployStaging
+    condition: >-
+      and(
+        succeeded(),
+        eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+        eq('${{ parameters.deployToProd }}', 'true')
+      )
+    variables:
+      - name: ENVIRONMENT
+        value: prod
+    jobs:
+      - deployment: SwapToProd
+        displayName: 'Swap staging → production'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'ghostrunner-prod'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: 'Swap staging slot to production'
+                  inputs:
+                    azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+
+                      echo "Swapping staging → production ..."
+                      az functionapp deployment slot swap \
+                        --resource-group $(RG_FUNCTIONS) \
+                        --name $(FUNCTION_APP_BASE_NAME)-prod \
+                        --slot staging \
+                        --target-slot production
+
+                      echo "✅ Production swap complete"
+
+                - task: AzureCLI@2
+                  displayName: 'Smoke test – Production'
+                  inputs:
+                    azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      FUNC_URL="https://$(FUNCTION_APP_BASE_NAME)-prod.azurewebsites.net/api/health"
+                      echo "Verifying production at $FUNC_URL ..."
+
+                      for i in $(seq 1 5); do
+                        STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$FUNC_URL" || true)
+                        if [ "$STATUS" = "200" ]; then
+                          echo "✅ Production health check passed"
+                          exit 0
+                        fi
+                        echo "Attempt $i – HTTP $STATUS, retrying in 10s ..."
+                        sleep 10
+                      done
+
+                      echo "##vso[task.logissue type=error]Production health check failed – consider rollback"
+                      exit 1

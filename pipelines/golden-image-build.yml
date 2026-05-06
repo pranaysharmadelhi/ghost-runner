@@ -1,0 +1,275 @@
+# pipelines/golden-image-build.yml
+# Build and distribute a golden VM image via Azure Image Builder,
+# then update the VMSS to use the new image version.
+#
+# Stages
+#   Prepare       – create / update Image Builder template
+#   Build         – run the image build
+#   Distribute    – publish to Azure Compute Gallery
+#   UpdateVMSS    – roll out the new image to the scale set
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - infra/golden-image/**
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - infra/golden-image/**
+
+parameters:
+  - name: environment
+    displayName: 'Target environment'
+    type: string
+    default: dev
+    values:
+      - dev
+      - prod
+
+  - name: forceRebuild
+    displayName: 'Force image rebuild'
+    type: boolean
+    default: false
+
+variables:
+  - template: templates/common-vars.yml
+  - name: ENVIRONMENT
+    value: '${{ parameters.environment }}'
+  - name: GALLERY_NAME
+    value: 'ghostrunner_gallery_$(ENVIRONMENT)'
+  - name: IMAGE_DEFINITION
+    value: 'ghostrunner-worker'
+  - name: IMAGE_TEMPLATE_NAME
+    value: 'ghostrunner-worker-template'
+  - name: IMAGE_VERSION
+    value: '1.0.$(Build.BuildId)'
+
+stages:
+  # ────────────────────────────────────────────────────────────────────
+  # Stage 1 – Prepare Image Builder Template
+  # ────────────────────────────────────────────────────────────────────
+  - stage: Prepare
+    displayName: 'Prepare Image Template'
+    jobs:
+      - job: CreateTemplate
+        displayName: 'Create / Update Image Builder Template'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: 'Ensure Compute Gallery exists'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                az sig create \
+                  --resource-group $(RG_GALLERY) \
+                  --gallery-name $(GALLERY_NAME) \
+                  --location $(PRIMARY_REGION) \
+                  2>/dev/null || echo "Gallery already exists"
+
+                az sig image-definition create \
+                  --resource-group $(RG_GALLERY) \
+                  --gallery-name $(GALLERY_NAME) \
+                  --gallery-image-definition $(IMAGE_DEFINITION) \
+                  --publisher GhostRunner \
+                  --offer WorkerImage \
+                  --sku worker-gen2 \
+                  --os-type Windows \
+                  --os-state Generalized \
+                  --hyper-v-generation V2 \
+                  2>/dev/null || echo "Image definition already exists"
+
+          - task: AzureCLI@2
+            displayName: 'Deploy Image Builder template'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                # Remove previous template if it exists (templates are immutable once built)
+                az image builder delete \
+                  --resource-group $(RG_GALLERY) \
+                  --name $(IMAGE_TEMPLATE_NAME) \
+                  2>/dev/null || true
+
+                if [ -f "infra/golden-image/main.bicep" ]; then
+                  az deployment group create \
+                    --resource-group $(RG_GALLERY) \
+                    --template-file infra/golden-image/main.bicep \
+                    --parameters \
+                      environment=$(ENVIRONMENT) \
+                      location=$(PRIMARY_REGION) \
+                      galleryName=$(GALLERY_NAME) \
+                      imageDefinition=$(IMAGE_DEFINITION) \
+                      imageTemplateName=$(IMAGE_TEMPLATE_NAME) \
+                      imageVersion=$(IMAGE_VERSION) \
+                    --name "golden-img-tpl-$(Build.BuildId)"
+                else
+                  echo "##[warning]infra/golden-image/main.bicep not found – skipping Bicep deploy"
+                fi
+
+  # ────────────────────────────────────────────────────────────────────
+  # Stage 2 – Build Image
+  # ────────────────────────────────────────────────────────────────────
+  - stage: BuildImage
+    displayName: 'Build Golden Image'
+    dependsOn: Prepare
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: RunImageBuild
+        displayName: 'Run Image Builder'
+        pool:
+          vmImage: 'ubuntu-latest'
+        timeoutInMinutes: 120
+        steps:
+          - task: AzureCLI@2
+            displayName: 'Start image build'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                echo "Starting image build – this may take 30-60 minutes ..."
+                az image builder run \
+                  --resource-group $(RG_GALLERY) \
+                  --name $(IMAGE_TEMPLATE_NAME)
+
+          - task: AzureCLI@2
+            displayName: 'Verify build status'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                STATUS=$(az image builder show \
+                  --resource-group $(RG_GALLERY) \
+                  --name $(IMAGE_TEMPLATE_NAME) \
+                  --query "lastRunStatus.runState" -o tsv)
+
+                echo "Build status: $STATUS"
+
+                if [ "$STATUS" != "Succeeded" ]; then
+                  az image builder show \
+                    --resource-group $(RG_GALLERY) \
+                    --name $(IMAGE_TEMPLATE_NAME) \
+                    --query "lastRunStatus" -o json
+                  echo "##vso[task.logissue type=error]Image build failed with status: $STATUS"
+                  exit 1
+                fi
+
+  # ────────────────────────────────────────────────────────────────────
+  # Stage 3 – Distribute to Compute Gallery
+  # ────────────────────────────────────────────────────────────────────
+  - stage: Distribute
+    displayName: 'Distribute to Gallery'
+    dependsOn: BuildImage
+    jobs:
+      - job: VerifyDistribution
+        displayName: 'Verify Image Version'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: AzureCLI@2
+            displayName: 'Verify image version in gallery'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                echo "Listing latest image versions ..."
+                az sig image-version list \
+                  --resource-group $(RG_GALLERY) \
+                  --gallery-name $(GALLERY_NAME) \
+                  --gallery-image-definition $(IMAGE_DEFINITION) \
+                  --query "sort_by([], &publishingProfile.publishedDate)[-3:]" \
+                  -o table
+
+                LATEST_VERSION=$(az sig image-version list \
+                  --resource-group $(RG_GALLERY) \
+                  --gallery-name $(GALLERY_NAME) \
+                  --gallery-image-definition $(IMAGE_DEFINITION) \
+                  --query "sort_by([], &publishingProfile.publishedDate)[-1].name" \
+                  -o tsv)
+
+                echo "##vso[task.setvariable variable=LATEST_IMAGE_VERSION;isOutput=true]$LATEST_VERSION"
+                echo "✅ Latest image version: $LATEST_VERSION"
+            name: imageInfo
+
+  # ────────────────────────────────────────────────────────────────────
+  # Stage 4 – Update VMSS
+  # ────────────────────────────────────────────────────────────────────
+  - stage: UpdateVMSS
+    displayName: 'Update VMSS Image'
+    dependsOn: Distribute
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: RolloutImage
+        displayName: 'Roll Out New Image'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'ghostrunner-${{ parameters.environment }}'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: 'Update VMSS model image'
+                  inputs:
+                    azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+
+                      IMAGE_ID=$(az sig image-version list \
+                        --resource-group $(RG_GALLERY) \
+                        --gallery-name $(GALLERY_NAME) \
+                        --gallery-image-definition $(IMAGE_DEFINITION) \
+                        --query "sort_by([], &publishingProfile.publishedDate)[-1].id" \
+                        -o tsv)
+
+                      echo "Updating VMSS to image: $IMAGE_ID"
+
+                      # Discover VMSS in the resource group
+                      VMSS_NAME=$(az vmss list \
+                        --resource-group $(RG_VMSS) \
+                        --query "[0].name" -o tsv)
+
+                      if [ -z "$VMSS_NAME" ]; then
+                        echo "##vso[task.logissue type=warning]No VMSS found in $(RG_VMSS)"
+                        exit 0
+                      fi
+
+                      az vmss update \
+                        --resource-group $(RG_VMSS) \
+                        --name "$VMSS_NAME" \
+                        --set "virtualMachineProfile.storageProfile.imageReference.id=$IMAGE_ID"
+
+                      echo "Starting rolling upgrade ..."
+                      az vmss rolling-upgrade start \
+                        --resource-group $(RG_VMSS) \
+                        --name "$VMSS_NAME" \
+                        || echo "##[warning]Rolling upgrade not configured – instances will update on next scale event"
+
+                      echo "✅ VMSS $VMSS_NAME updated to image $IMAGE_ID"

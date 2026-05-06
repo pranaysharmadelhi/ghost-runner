@@ -1,0 +1,6 @@
+{
+  "event": "postToolUse",
+  "tools": ["edit", "create"],
+  "description": "Dispatches architecture, DevOps/CI, security, and tech-writing review agents in parallel after every code change.",
+  "script": ".github/hooks/dispatch-review-agents.sh"
+}

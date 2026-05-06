@@ -1,0 +1,34 @@
+# pipelines/templates/common-vars.yml
+# Shared variables for all GhostRunner pipelines.
+
+variables:
+  # ── Azure Container Registry ──────────────────────────────────────
+  ACR_NAME: 'ghostrunneracr'
+  ACR_LOGIN_SERVER: '$(ACR_NAME).azurecr.io'
+  AZURE_SERVICE_CONNECTION: 'GhostRunner-Azure-ServiceConnection'
+
+  # ── Resource Groups (pattern: rg-ghostrunner-<component>-<env>) ──
+  RG_PREFIX: 'rg-ghostrunner'
+  RG_ACR: '$(RG_PREFIX)-acr-$(ENVIRONMENT)'
+  RG_VMSS: '$(RG_PREFIX)-vmss-$(ENVIRONMENT)'
+  RG_FUNCTIONS: '$(RG_PREFIX)-functions-$(ENVIRONMENT)'
+  RG_GALLERY: '$(RG_PREFIX)-gallery-$(ENVIRONMENT)'
+
+  # ── Regions ────────────────────────────────────────────────────────
+  PRIMARY_REGION: 'eastus2'
+  SECONDARY_REGION: 'westus2'
+
+  # ── Common Tags (JSON – consumed by Bicep deployments) ────────────
+  COMMON_TAGS: >-
+    {
+      "project": "ghost-runner",
+      "managedBy": "azure-devops",
+      "repository": "pranaysharmadelhi/ghost-runner"
+    }
+
+  # ── Docker ─────────────────────────────────────────────────────────
+  DOCKER_IMAGE_NAME: 'scraping-worker-webcall'
+  DOCKER_BUILDKIT: 1
+
+  # ── Bicep ──────────────────────────────────────────────────────────
+  BICEP_VERSION: 'latest'

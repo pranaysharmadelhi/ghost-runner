@@ -1,0 +1,191 @@
+# ---------------------------------------------------------------------------
+# Azure DevOps Pipeline — Ghost-Runner Golden Image Build
+# ---------------------------------------------------------------------------
+# Triggers on changes under infra/golden-image/** and builds a new
+# VM image via Azure Image Builder, then distributes it to the
+# Azure Compute Gallery.
+# ---------------------------------------------------------------------------
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - infra/golden-image/**
+
+pr:
+  paths:
+    include:
+      - infra/golden-image/**
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  azureSubscription: 'ghost-runner-azure-connection'   # Azure DevOps service connection name
+  resourceGroup: 'ghost-runner-rg'
+  location: 'eastus'
+  imageTemplateName: 'ghost-runner-worker-image'
+  galleryName: 'ghostRunnerGallery'
+  galleryImageDefinition: 'ghost-runner-worker'
+  galleryImageVersion: '1.0.$(Build.BuildId)'
+  storageAccountName: 'ghostrunnerscripts'
+  storageContainerName: 'image-builder-scripts'
+  userAssignedIdentityName: 'ghost-runner-image-builder-identity'
+  scriptsDir: '$(Build.SourcesDirectory)/infra/golden-image'
+
+stages:
+  # -----------------------------------------------------------------------
+  # Stage 1 — Upload customization scripts to Azure Blob Storage
+  # -----------------------------------------------------------------------
+  - stage: UploadScripts
+    displayName: 'Upload scripts to Blob Storage'
+    jobs:
+      - job: Upload
+        displayName: 'Upload customization scripts'
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: 'Upload scripts to storage account'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                ACCOUNT="$(storageAccountName)"
+                CONTAINER="$(storageContainerName)"
+
+                # Create container if it doesn't exist (idempotent)
+                az storage container create \
+                  --account-name "$ACCOUNT" \
+                  --name "$CONTAINER" \
+                  --auth-mode login \
+                  --output none 2>/dev/null || true
+
+                # Upload scripts and the worker entry-point
+                for file in \
+                  "$(scriptsDir)/scripts/install-docker.sh" \
+                  "$(scriptsDir)/scripts/install-tools.sh" \
+                  "$(scriptsDir)/scripts/install-worker.sh" \
+                  "$(scriptsDir)/run-job.sh"; do
+
+                  echo "Uploading $(basename "$file")…"
+                  az storage blob upload \
+                    --account-name "$ACCOUNT" \
+                    --container-name "$CONTAINER" \
+                    --file "$file" \
+                    --name "$(basename "$file")" \
+                    --overwrite \
+                    --auth-mode login \
+                    --output none
+                done
+
+                # Generate a SAS-based base URI valid for 4 hours
+                EXPIRY=$(date -u -d "+4 hours" '+%Y-%m-%dT%H:%MZ')
+                SAS=$(az storage container generate-sas \
+                  --account-name "$ACCOUNT" \
+                  --name "$CONTAINER" \
+                  --permissions r \
+                  --expiry "$EXPIRY" \
+                  --auth-mode login \
+                  --as-user \
+                  --output tsv)
+
+                BASE_URI="https://${ACCOUNT}.blob.core.windows.net/${CONTAINER}"
+                echo "##vso[task.setvariable variable=scriptsBaseUri;isOutput=true]${BASE_URI}?${SAS}"
+            name: uploadStep
+
+  # -----------------------------------------------------------------------
+  # Stage 2 — Deploy Image Builder template and build the image
+  # -----------------------------------------------------------------------
+  - stage: BuildImage
+    displayName: 'Build Golden Image'
+    dependsOn: UploadScripts
+    variables:
+      scriptsBaseUri: $[ stageDependencies.UploadScripts.Upload.outputs['uploadStep.scriptsBaseUri'] ]
+    jobs:
+      - job: Build
+        displayName: 'Deploy template & run build'
+        timeoutInMinutes: 180
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: 'Get identity resource ID'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                IDENTITY_ID=$(az identity show \
+                  --resource-group "$(resourceGroup)" \
+                  --name "$(userAssignedIdentityName)" \
+                  --query id --output tsv)
+                echo "##vso[task.setvariable variable=identityResourceId]${IDENTITY_ID}"
+
+          - task: AzureCLI@2
+            displayName: 'Delete existing image template (idempotent)'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                az image builder delete \
+                  --resource-group "$(resourceGroup)" \
+                  --name "$(imageTemplateName)" \
+                  --output none 2>/dev/null || true
+
+          - task: AzureResourceManagerTemplateDeployment@3
+            displayName: 'Deploy Image Builder ARM template'
+            inputs:
+              azureResourceManagerConnection: $(azureSubscription)
+              resourceGroupName: $(resourceGroup)
+              location: $(location)
+              templateLocation: 'Linked artifact'
+              csmFile: '$(scriptsDir)/image-builder-template.json'
+              overrideParameters: >-
+                -imageTemplateName "$(imageTemplateName)"
+                -userAssignedIdentityResourceId "$(identityResourceId)"
+                -galleryName "$(galleryName)"
+                -galleryImageDefinitionName "$(galleryImageDefinition)"
+                -galleryImageVersion "$(galleryImageVersion)"
+                -scriptsBaseUri "$(scriptsBaseUri)"
+              deploymentMode: Incremental
+
+          - task: AzureCLI@2
+            displayName: 'Run image build'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                echo "Starting image build — this may take 30-60 minutes…"
+                az image builder run \
+                  --resource-group "$(resourceGroup)" \
+                  --name "$(imageTemplateName)" \
+                  --output none
+                echo "Image build completed successfully."
+
+          - task: AzureCLI@2
+            displayName: 'Verify image version in gallery'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                az sig image-version show \
+                  --resource-group "$(resourceGroup)" \
+                  --gallery-name "$(galleryName)" \
+                  --gallery-image-definition "$(galleryImageDefinition)" \
+                  --gallery-image-version "$(galleryImageVersion)" \
+                  --query '{name:name, provisioningState:provisioningState}' \
+                  --output table
+                echo "Golden image $(galleryImageVersion) published."

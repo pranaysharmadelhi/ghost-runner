@@ -1,0 +1,48 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "description": "Shared parameters for the ghost-runner platform infrastructure."
+  },
+  "parameters": {
+    "resourceGroupNamingConvention": {
+      "value": "rg-ghostrunner-{component}-{environment}-{region}",
+      "metadata": {
+        "description": "Pattern: rg-ghostrunner-{component}-{environment}-{region}. Example: rg-ghostrunner-vmss-prod-eastus"
+      }
+    },
+    "defaultTags": {
+      "value": {
+        "project": "ghost-runner",
+        "managedBy": "bicep"
+      }
+    },
+    "environments": {
+      "value": [
+        "dev",
+        "prod"
+      ]
+    },
+    "regions": {
+      "value": [
+        "eastus",
+        "eastus2",
+        "centralus",
+        "southcentralus",
+        "northcentralus",
+        "westus",
+        "westus2",
+        "westus3"
+      ]
+    },
+    "namingPrefixes": {
+      "value": {
+        "vmss": "vmss-ghostrunner",
+        "vnet": "vnet-ghostrunner",
+        "subnet": "snet-workers",
+        "nsg": "nsg-ghostrunner",
+        "acr": "acrghostrunner"
+      }
+    }
+  }
+}

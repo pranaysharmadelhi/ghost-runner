@@ -1,0 +1,168 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "imageTemplateName": {
+      "type": "string",
+      "defaultValue": "ghost-runner-worker-image",
+      "metadata": {
+        "description": "Name of the Azure Image Builder template resource."
+      }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region for the Image Builder resource."
+      }
+    },
+    "userAssignedIdentityResourceId": {
+      "type": "string",
+      "metadata": {
+        "description": "Resource ID of the user-assigned managed identity used by Image Builder."
+      }
+    },
+    "galleryResourceGroup": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().name]",
+      "metadata": {
+        "description": "Resource group that contains the Azure Compute Gallery."
+      }
+    },
+    "galleryName": {
+      "type": "string",
+      "metadata": {
+        "description": "Name of the Azure Compute Gallery."
+      }
+    },
+    "galleryImageDefinitionName": {
+      "type": "string",
+      "defaultValue": "ghost-runner-worker",
+      "metadata": {
+        "description": "Image definition name inside the Compute Gallery."
+      }
+    },
+    "galleryImageVersion": {
+      "type": "string",
+      "defaultValue": "1.0.0",
+      "metadata": {
+        "description": "Semantic version for the gallery image (e.g. 1.0.0)."
+      }
+    },
+    "replicationRegions": {
+      "type": "array",
+      "defaultValue": [
+        "[resourceGroup().location]"
+      ],
+      "metadata": {
+        "description": "Regions to replicate the gallery image to."
+      }
+    },
+    "scriptsBaseUri": {
+      "type": "string",
+      "metadata": {
+        "description": "Base URI where customization scripts (install-docker.sh, etc.) are hosted. Typically an Azure Blob SAS URL or raw GitHub URL."
+      }
+    },
+    "vmSize": {
+      "type": "string",
+      "defaultValue": "Standard_D2s_v3",
+      "metadata": {
+        "description": "VM size used during the image build."
+      }
+    },
+    "buildTimeoutInMinutes": {
+      "type": "int",
+      "defaultValue": 120,
+      "metadata": {
+        "description": "Maximum time (minutes) for the image build before timeout."
+      }
+    }
+  },
+  "variables": {
+    "imageDefId": "[resourceId(parameters('galleryResourceGroup'), 'Microsoft.Compute/galleries/images', parameters('galleryName'), parameters('galleryImageDefinitionName'))]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.VirtualMachineImages/imageTemplates",
+      "apiVersion": "2022-07-01",
+      "name": "[parameters('imageTemplateName')]",
+      "location": "[parameters('location')]",
+      "identity": {
+        "type": "UserAssigned",
+        "userAssignedIdentities": {
+          "[parameters('userAssignedIdentityResourceId')]": {}
+        }
+      },
+      "properties": {
+        "buildTimeoutInMinutes": "[parameters('buildTimeoutInMinutes')]",
+        "vmProfile": {
+          "vmSize": "[parameters('vmSize')]",
+          "osDiskSizeGB": 30
+        },
+        "source": {
+          "type": "PlatformImage",
+          "publisher": "Canonical",
+          "offer": "0001-com-ubuntu-server-jammy",
+          "sku": "22_04-lts-gen2",
+          "version": "latest"
+        },
+        "customize": [
+          {
+            "type": "Shell",
+            "name": "install-docker",
+            "scriptUri": "[concat(parameters('scriptsBaseUri'), '/install-docker.sh')]"
+          },
+          {
+            "type": "Shell",
+            "name": "install-tools",
+            "scriptUri": "[concat(parameters('scriptsBaseUri'), '/install-tools.sh')]"
+          },
+          {
+            "type": "File",
+            "name": "stage-run-job-script",
+            "sourceUri": "[concat(parameters('scriptsBaseUri'), '/run-job.sh')]",
+            "destination": "/var/lib/image-builder/run-job.sh"
+          },
+          {
+            "type": "Shell",
+            "name": "install-worker-script",
+            "inline": [
+              "mkdir -p /opt/worker",
+              "cp /var/lib/image-builder/run-job.sh /opt/worker/run-job.sh",
+              "chown root:root /opt/worker/run-job.sh",
+              "chmod 0755 /opt/worker/run-job.sh",
+              "rm -rf /var/lib/image-builder"
+            ]
+          },
+          {
+            "type": "Shell",
+            "name": "cleanup",
+            "inline": [
+              "echo '>>> Cleaning up…'",
+              "apt-get clean",
+              "rm -rf /var/lib/apt/lists/*",
+              "echo '>>> Cleanup complete.'"
+            ]
+          }
+        ],
+        "distribute": [
+          {
+            "type": "SharedImage",
+            "galleryImageId": "[concat(variables('imageDefId'), '/versions/', parameters('galleryImageVersion'))]",
+            "runOutputName": "ghost-runner-worker-image",
+            "replicationRegions": "[parameters('replicationRegions')]",
+            "storageAccountType": "Standard_LRS",
+            "excludeFromLatest": false
+          }
+        ]
+      }
+    }
+  ],
+  "outputs": {
+    "imageTemplateResourceId": {
+      "type": "string",
+      "value": "[resourceId('Microsoft.VirtualMachineImages/imageTemplates', parameters('imageTemplateName'))]"
+    }
+  }
+}
